@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed custom Anthropic endpoints losing native web-search and other provider-opaque replay blocks when `wrapLeakedThinkingStream()` reprojected an assistant turn, preserving source order and signed continuations ([#6703](https://github.com/can1357/oh-my-pi/issues/6703)).
+
 ## [17.1.4] - 2026-07-26
 
 ### Added

@@ -5,6 +5,7 @@ import { inferCopilotInitiator } from "@oh-my-pi/pi-ai/providers/github-copilot-
 import {
 	convertToLlm,
 	SKILL_PROMPT_MESSAGE_TYPE,
+	sanitizeAssistantForReparentedHistory,
 	wrapSteeringForModel,
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 
@@ -446,5 +447,50 @@ describe("wrapSteeringForModel", () => {
 		expect(wrapped[1]).not.toBe(second);
 		expect(getUserText(wrapped[0])).toContain("<message>\nfirst steer\n</message>");
 		expect(getUserText(wrapped[1])).toContain("<message>\nsecond steer\n</message>");
+	});
+});
+
+describe("sanitizeAssistantForReparentedHistory", () => {
+	it("drops Anthropic replay-bound blocks and signatures under a new user turn", () => {
+		const message = {
+			role: "assistant" as const,
+			content: [
+				{ type: "thinking" as const, thinking: "reason", thinkingSignature: "sig" },
+				{ type: "redactedThinking" as const, data: "encrypted-thinking" },
+				{
+					type: "anthropicServerTool" as const,
+					block: { type: "server_tool_use" as const, id: "srvtoolu_1", name: "web_search" as const },
+				},
+				{
+					type: "fallback" as const,
+					from: { model: "claude-fable-5" },
+					to: { model: "claude-opus-5" },
+				},
+				{ type: "text" as const, text: "answer" },
+			],
+			api: "anthropic-messages" as const,
+			provider: "anthropic",
+			model: "claude-opus-5",
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop" as const,
+			providerPayload: { type: "openaiResponsesHistory" as const, items: [] },
+			timestamp: 1,
+		};
+
+		expect(sanitizeAssistantForReparentedHistory(message)).toEqual({
+			...message,
+			content: [
+				{ type: "thinking", thinking: "reason" },
+				{ type: "text", text: "answer" },
+			],
+			providerPayload: undefined,
+		});
 	});
 });

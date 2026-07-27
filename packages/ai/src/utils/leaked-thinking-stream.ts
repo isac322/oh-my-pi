@@ -68,12 +68,29 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 						break;
 					case "text_delta": {
 						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
 						const block = event.partial.content[event.contentIndex];
-						projector.text(event.delta, block?.type === "text" ? block.textSignature : undefined);
+						projector.text(
+							event.contentIndex,
+							event.delta,
+							block?.type === "text" ? block.textSignature : undefined,
+						);
+						break;
+					}
+					case "text_end": {
+						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
+						const block = event.partial.content[event.contentIndex];
+						projector.textEnd(
+							event.contentIndex,
+							event.content,
+							block?.type === "text" ? block.textSignature : undefined,
+						);
 						break;
 					}
 					case "thinking_delta": {
 						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
 						const block = event.partial.content[event.contentIndex];
 						projector.thinking(
 							event.contentIndex,
@@ -83,30 +100,39 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 						break;
 					}
 					case "thinking_end": {
+						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
 						const block = event.partial.content[event.contentIndex];
-						projector?.thinkingEnd(
+						projector.thinkingEnd(
 							event.contentIndex,
+							event.content,
 							block?.type === "thinking" ? block.thinkingSignature : undefined,
 						);
 						break;
 					}
 					case "image_end":
 						projector ??= new LeakedThinkingProjector(out, event.partial);
-						projector.image(event.content);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
+						projector.image(event.contentIndex, event.content);
 						break;
 					case "toolcall_start": {
 						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
 						const block = event.partial.content[event.contentIndex];
 						projector.toolStart(event.contentIndex, block?.type === "toolCall" ? block : undefined);
 						break;
 					}
 					case "toolcall_delta": {
+						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
 						const block = event.partial.content[event.contentIndex];
-						projector?.toolDelta(event.contentIndex, event.delta, block?.type === "toolCall" ? block : undefined);
+						projector.toolDelta(event.contentIndex, event.delta, block?.type === "toolCall" ? block : undefined);
 						break;
 					}
 					case "toolcall_end":
-						projector?.toolEnd(event.contentIndex, event.toolCall);
+						projector ??= new LeakedThinkingProjector(out, event.partial);
+						projector.syncOpaqueBefore(event.partial, event.contentIndex);
+						projector.toolEnd(event.contentIndex, event.toolCall);
 						break;
 					case "done": {
 						projector ??= new LeakedThinkingProjector(out, event.message);
@@ -120,9 +146,8 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 						out.push({ type: "error", reason: event.reason, error: { ...event.error, content } });
 						return;
 					}
-					// text_start/text_end/thinking_start are ignored: the projector owns
-					// block boundaries (matches wrapInbandToolStream). thinking_end is
-					// handled to capture the signature Anthropic delivers at block close.
+					// text_start/thinking_start are ignored: the projector owns
+					// block boundaries (matches wrapInbandToolStream).
 				}
 			}
 			// Inner ended via end(result) without a terminal event.
@@ -139,7 +164,7 @@ export function wrapLeakedThinkingStream(inner: AssistantMessageEventStream): As
 	return out;
 }
 
-type OpenBlock = { index: number } | undefined;
+type OpenBlock = { index: number; srcIndex: number } | undefined;
 
 /**
  * Re-projects an inner stream's events into `out`, healing leaked reasoning out
@@ -151,14 +176,22 @@ class LeakedThinkingProjector {
 	#partial: AssistantMessage;
 	#text: OpenBlock;
 	#thinking: OpenBlock;
-	/** Total visible text length fed to the healer, to replay any un-streamed tail in {@link finish}. */
-	#fedLen = 0;
-	/** Latest non-undefined text signature seen, stamped onto held-back text flushed later. */
-	#lastTextSignature: string | undefined;
+	/** Visible text bytes already fed for each source content block. */
+	#fedTextLengths = new Map<number, number>();
+	/** Native thinking bytes already projected for each source content block. */
+	#fedThinkingLengths = new Map<number, number>();
+	/** Latest source text block feeding the healer, used to tag held-back fragments. */
+	#lastTextSourceIndex: number | undefined;
+	/** Signatures keyed by source block so held fragments never inherit an adjacent block's signature. */
+	#textSignatures = new Map<number, string>();
 	/** Forwarded native tool calls, keyed by the inner stream's `contentIndex`. */
-	#toolBlocks = new Map<number, { index: number; block: StreamingToolCall }>();
+	#toolBlocks = new Map<number, { index: number; block: StreamingToolCall; ended: boolean }>();
 	/** Projected native thinking blocks, keyed by the inner stream's `contentIndex`. */
 	#thinkingBlocks = new Map<number, number>();
+	/** Source blocks that already produced projected content. */
+	#projectedSources = new Set<number>();
+	/** Source slots already inspected for event-less provider-opaque blocks. */
+	#nextSourceIndexToInspect = 0;
 	/** Native thinking blocks whose projected `thinking_end` awaits the source end event. */
 	#pendingThinkingEnds = new Set<number>();
 
@@ -167,20 +200,56 @@ class LeakedThinkingProjector {
 		this.#partial = { ...seed, content: [] };
 		this.#out.push({ type: "start", partial: this.#partial });
 	}
+	/**
+	 * Forward event-less provider blocks before projecting a later source slot,
+	 * so emitted `contentIndex` values remain valid in the terminal message.
+	 */
+	syncOpaqueBefore(message: AssistantMessage, beforeIndex: number): void {
+		const limit = Math.min(beforeIndex, message.content.length);
+		while (this.#nextSourceIndexToInspect < limit) {
+			const srcIndex = this.#nextSourceIndexToInspect++;
+			const block = message.content[srcIndex];
+			if (!block || this.#projectedSources.has(srcIndex)) continue;
+			switch (block.type) {
+				case "text":
+				case "thinking":
+				case "image":
+				case "toolCall":
+					break;
+				default:
+					this.#forwardOpaque(srcIndex, block);
+					break;
+			}
+		}
+	}
 
 	/** Feed a visible-text delta through the healer, splitting leaked fences live. */
-	text(delta: string, signature: string | undefined): void {
-		this.#fedLen += delta.length;
-		if (signature !== undefined) this.#lastTextSignature = signature;
-		this.#apply(this.#healer.feedEvents(delta), this.#lastTextSignature);
+	text(srcIndex: number, delta: string, signature: string | undefined): void {
+		this.#projectedSources.add(srcIndex);
+		this.#fedTextLengths.set(srcIndex, (this.#fedTextLengths.get(srcIndex) ?? 0) + delta.length);
+		this.#lastTextSourceIndex = srcIndex;
+		if (signature !== undefined) this.#textSignatures.set(srcIndex, signature);
+		this.#apply(this.#healer.feedEvents(delta), this.#textSignatures.get(srcIndex), srcIndex);
+	}
+
+	/** Close a source text block after replaying any terminal-only tail. */
+	textEnd(srcIndex: number, content: string, signature: string | undefined): void {
+		this.#recoverTextTail(srcIndex, content, signature);
+		this.#flushHealer();
+		this.#closeText();
+		this.#closeThinking();
+		this.#lastTextSourceIndex = undefined;
 	}
 
 	/** Forward a native thinking delta, preserving its source block identity and signature. */
 	thinking(srcIndex: number, delta: string, signature: string | undefined): void {
+		if (this.#thinking && this.#thinking.srcIndex !== srcIndex) this.#closeThinking();
+		this.#projectedSources.add(srcIndex);
+		this.#fedThinkingLengths.set(srcIndex, (this.#fedThinkingLengths.get(srcIndex) ?? 0) + delta.length);
 		let index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
 			if (this.#thinking && this.#pendingThinkingEnds.has(this.#thinking.index)) this.#closeThinking();
-			index = this.#openThinking();
+			index = this.#openThinking(srcIndex);
 			this.#thinkingBlocks.set(srcIndex, index);
 			this.#pendingThinkingEnds.add(index);
 		}
@@ -194,20 +263,14 @@ class LeakedThinkingProjector {
 	 * Finalize a native thinking block by source identity. Its projected end is
 	 * deferred until this event so stream consumers observe the completed
 	 * signature before the block closes, even when later blocks started first.
-	 *
-	 * A block that never streamed a delta but closes with a signature is
-	 * projected here instead of dropped: Gemini thought signatures arrive via
-	 * OpenRouter's Responses translation as a text-less reasoning item whose id
-	 * is the following function call's `call_id`. Losing that signature makes
-	 * every current-turn function-call replay unsigned, which Gemini 3 punishes
-	 * with empty stops and `server_error: stream closed with reason: error`.
 	 */
-	thinkingEnd(srcIndex: number, signature: string | undefined): void {
+	thinkingEnd(srcIndex: number, content: string, signature: string | undefined): void {
 		const index = this.#thinkingBlocks.get(srcIndex);
 		if (index === undefined) {
-			if (signature) this.#projectSignedThinking(srcIndex, "", signature);
+			this.#projectNativeThinking(srcIndex, content, signature);
 			return;
 		}
+		this.#recoverThinkingTail(srcIndex, content, signature);
 		if (signature !== undefined) {
 			(this.#partial.content[index] as ThinkingContent).thinkingSignature = signature;
 		}
@@ -217,31 +280,34 @@ class LeakedThinkingProjector {
 	}
 
 	/**
-	 * Project a completed signature-bearing thinking block whose deltas never
-	 * reached the projector. Releases held-back text first (same boundary
-	 * semantics as {@link toolStart}) so block order survives for replay —
-	 * the signature item must precede the function call it signs.
+	 * Project a completed native thinking block whose deltas never reached the
+	 * wrapper. Releases held-back text first so source ordering survives.
 	 */
-	#projectSignedThinking(srcIndex: number, thinking: string, signature: string): void {
-		this.#apply(this.#healer.flushEvents(), this.#lastTextSignature);
+	#projectNativeThinking(srcIndex: number, thinking: string, signature: string | undefined): void {
+		this.#flushHealer();
 		this.#closeText();
 		this.#closeThinking();
-		this.#partial.content.push({ type: "thinking", thinking, thinkingSignature: signature });
-		const index = this.#partial.content.length - 1;
+		const block: ThinkingContent =
+			signature === undefined
+				? { type: "thinking", thinking }
+				: { type: "thinking", thinking, thinkingSignature: signature };
+		const index = this.#pushBlock(srcIndex, block);
 		this.#thinkingBlocks.set(srcIndex, index);
+		this.#fedThinkingLengths.set(srcIndex, thinking.length);
 		this.#out.push({ type: "thinking_start", contentIndex: index, partial: this.#partial });
 		this.#emitThinkingEnd(index);
 	}
 
 	/** Forward a completed native image after releasing held text. */
-	image(content: ImageContent): void {
-		this.#apply(this.#healer.flushEvents(), this.#lastTextSignature);
+	image(srcIndex: number, content: ImageContent): void {
+		if (this.#projectedSources.has(srcIndex)) return;
+		this.#flushHealer();
 		this.#closeText();
 		this.#closeThinking();
-		this.#partial.content.push(content);
+		const index = this.#pushBlock(srcIndex, content);
 		this.#out.push({
 			type: "image_end",
-			contentIndex: this.#partial.content.length - 1,
+			contentIndex: index,
 			content,
 			partial: this.#partial,
 		});
@@ -249,14 +315,13 @@ class LeakedThinkingProjector {
 
 	/** Forward a native tool call's start, releasing any held-back text first. */
 	toolStart(srcIndex: number, source: StreamingToolCall | undefined): void {
-		if (!source) return;
-		this.#apply(this.#healer.flushEvents(), this.#lastTextSignature);
+		if (!source || this.#toolBlocks.has(srcIndex)) return;
+		this.#flushHealer();
 		this.#closeText();
 		this.#closeThinking();
 		const block = cloneToolCall(source);
-		this.#partial.content.push(block);
-		const index = this.#partial.content.length - 1;
-		this.#toolBlocks.set(srcIndex, { index, block });
+		const index = this.#pushBlock(srcIndex, block);
+		this.#toolBlocks.set(srcIndex, { index, block, ended: false });
 		this.#out.push({ type: "toolcall_start", contentIndex: index, partial: this.#partial });
 	}
 
@@ -266,7 +331,7 @@ class LeakedThinkingProjector {
 			this.toolStart(srcIndex, source);
 			entry = this.#toolBlocks.get(srcIndex);
 		}
-		if (!entry) return;
+		if (!entry || entry.ended) return;
 		if (source) syncToolCall(entry.block, source);
 		this.#out.push({ type: "toolcall_delta", contentIndex: entry.index, delta, partial: this.#partial });
 	}
@@ -275,78 +340,119 @@ class LeakedThinkingProjector {
 		const entry = this.#toolBlocks.get(srcIndex);
 		if (entry) {
 			syncToolCall(entry.block, toolCall);
+			if (entry.ended) return;
+			entry.ended = true;
 			this.#out.push({
 				type: "toolcall_end",
 				contentIndex: entry.index,
 				toolCall: entry.block,
 				partial: this.#partial,
 			});
-			this.#toolBlocks.delete(srcIndex);
 			return;
 		}
 		// `end` without a matching `start` — release held text, then forward whole.
-		this.#apply(this.#healer.flushEvents(), this.#lastTextSignature);
+		this.#flushHealer();
 		this.#closeText();
 		this.#closeThinking();
 		const block = cloneToolCall(toolCall);
-		this.#partial.content.push(block);
-		const index = this.#partial.content.length - 1;
+		const index = this.#pushBlock(srcIndex, block);
+		this.#toolBlocks.set(srcIndex, { index, block, ended: true });
 		this.#out.push({ type: "toolcall_start", contentIndex: index, partial: this.#partial });
 		this.#out.push({ type: "toolcall_end", contentIndex: index, toolCall: block, partial: this.#partial });
 	}
 
 	/**
-	 * Finalize: replay any un-streamed visible-text tail from `message.content`,
-	 * flush held-back fragments, close open blocks, and return the healed content.
+	 * Finalize every source block while preserving the live projected array and
+	 * its emitted `contentIndex` values.
 	 */
 	finish(message: AssistantMessage): AssistantMessage["content"] {
-		for (const [srcIndex] of this.#thinkingBlocks) {
-			const block = message.content[srcIndex];
-			this.thinkingEnd(srcIndex, block?.type === "thinking" ? block.thinkingSignature : undefined);
-		}
-		// Safety net: signature-bearing thinking blocks whose events never
-		// reached the projector at all (e.g. a terminal message assembled from
-		// blocks that skipped per-item events) must still survive with their
-		// text and signature intact.
 		for (let srcIndex = 0; srcIndex < message.content.length; srcIndex++) {
 			const block = message.content[srcIndex];
-			if (block?.type !== "thinking" || !block.thinkingSignature) continue;
-			if (this.#thinkingBlocks.has(srcIndex)) continue;
-			this.#projectSignedThinking(srcIndex, block.thinking, block.thinkingSignature);
-		}
-		let fullText = "";
-		let tailSignature: string | undefined;
-		for (const block of message.content) {
-			if (block.type === "text") {
-				fullText += block.text;
-				tailSignature = block.textSignature;
+			if (!block) continue;
+			switch (block.type) {
+				case "text":
+					this.#recoverTextTail(srcIndex, block.text, block.textSignature);
+					this.#flushHealer();
+					this.#closeText();
+					this.#closeThinking();
+					this.#lastTextSourceIndex = undefined;
+					break;
+				case "thinking":
+					if (!this.#thinkingBlocks.has(srcIndex)) {
+						this.#projectNativeThinking(srcIndex, block.thinking, block.thinkingSignature);
+					} else {
+						this.thinkingEnd(srcIndex, block.thinking, block.thinkingSignature);
+					}
+					break;
+				case "image":
+					this.image(srcIndex, block);
+					break;
+				case "toolCall":
+					this.toolEnd(srcIndex, block);
+					break;
+				default:
+					this.#forwardOpaque(srcIndex, block);
+					break;
 			}
 		}
-		if (tailSignature !== undefined) this.#lastTextSignature = tailSignature;
-		if (fullText.length > this.#fedLen) {
-			this.#apply(this.#healer.feedEvents(fullText.slice(this.#fedLen)), this.#lastTextSignature);
-		}
-		this.#apply(this.#healer.flushEvents(), this.#lastTextSignature);
+
+		this.#flushHealer();
 		this.#closeText();
 		this.#closeThinking();
 		return this.#partial.content;
 	}
 
-	#apply(events: readonly StreamMarkupHealingEvent[], signature?: string): void {
-		for (const event of events) {
-			if (event.type === "text") this.#emitText(event.text, signature);
-			else if (event.type === "thinking") this.#emitHealedThinking(event.thinking);
+	#recoverTextTail(srcIndex: number, content: string, signature: string | undefined): void {
+		if (signature !== undefined) this.#textSignatures.set(srcIndex, signature);
+		const fed = this.#fedTextLengths.get(srcIndex) ?? 0;
+		if (content.length > fed) this.text(srcIndex, content.slice(fed), signature);
+		else this.#projectedSources.add(srcIndex);
+	}
+
+	#recoverThinkingTail(srcIndex: number, content: string, signature: string | undefined): void {
+		const fed = this.#fedThinkingLengths.get(srcIndex) ?? 0;
+		if (content.length > fed) this.thinking(srcIndex, content.slice(fed), signature);
+	}
+
+	#forwardOpaque(srcIndex: number, block: AssistantMessage["content"][number]): void {
+		if (this.#projectedSources.has(srcIndex)) return;
+		this.#flushHealer();
+		this.#closeText();
+		this.#closeThinking();
+		this.#pushBlock(srcIndex, block);
+	}
+
+	#pushBlock(srcIndex: number, block: AssistantMessage["content"][number]): number {
+		this.#partial.content.push(block);
+		this.#projectedSources.add(srcIndex);
+		return this.#partial.content.length - 1;
+	}
+
+	#flushHealer(): void {
+		if (this.#lastTextSourceIndex === undefined) return;
+		const srcIndex = this.#lastTextSourceIndex;
+		const signature = this.#textSignatures.get(srcIndex);
+		this.#apply(this.#healer.flushEvents(), signature, srcIndex);
+		if (signature !== undefined && this.#text?.srcIndex === srcIndex) {
+			(this.#partial.content[this.#text.index] as TextContent).textSignature = signature;
 		}
 	}
 
-	#emitText(text: string, signature: string | undefined): void {
+	#apply(events: readonly StreamMarkupHealingEvent[], signature: string | undefined, srcIndex: number): void {
+		for (const event of events) {
+			if (event.type === "text") this.#emitText(srcIndex, event.text, signature);
+			else if (event.type === "thinking") this.#emitHealedThinking(srcIndex, event.thinking);
+		}
+	}
+
+	#emitText(srcIndex: number, text: string, signature: string | undefined): void {
 		if (text.length === 0) return;
 		this.#closeThinking();
+		if (this.#text?.srcIndex !== srcIndex) this.#closeText();
 		if (!this.#text) {
 			const block: TextContent =
 				signature === undefined ? { type: "text", text: "" } : { type: "text", text: "", textSignature: signature };
-			this.#partial.content.push(block);
-			this.#text = { index: this.#partial.content.length - 1 };
+			this.#text = { index: this.#pushBlock(srcIndex, block), srcIndex };
 			this.#out.push({ type: "text_start", contentIndex: this.#text.index, partial: this.#partial });
 		} else if (signature !== undefined) {
 			(this.#partial.content[this.#text.index] as TextContent).textSignature = signature;
@@ -357,19 +463,19 @@ class LeakedThinkingProjector {
 	}
 
 	/** Healed (leaked) thinking carries no signature, matching the source fence. */
-	#emitHealedThinking(text: string): void {
+	#emitHealedThinking(srcIndex: number, text: string): void {
 		if (text.length === 0) return;
-		const index = this.#openThinking();
+		const index = this.#openThinking(srcIndex);
 		const block = this.#partial.content[index] as ThinkingContent;
 		block.thinking += text;
 		this.#out.push({ type: "thinking_delta", contentIndex: index, delta: text, partial: this.#partial });
 	}
 
-	#openThinking(): number {
+	#openThinking(srcIndex: number): number {
 		this.#closeText();
+		if (this.#thinking?.srcIndex !== srcIndex) this.#closeThinking();
 		if (!this.#thinking) {
-			this.#partial.content.push({ type: "thinking", thinking: "" });
-			this.#thinking = { index: this.#partial.content.length - 1 };
+			this.#thinking = { index: this.#pushBlock(srcIndex, { type: "thinking", thinking: "" }), srcIndex };
 			this.#out.push({ type: "thinking_start", contentIndex: this.#thinking.index, partial: this.#partial });
 		}
 		return this.#thinking.index;

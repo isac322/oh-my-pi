@@ -357,6 +357,177 @@ describe("wrapLeakedThinkingStream", () => {
 		expect(thinks(result).map(b => [b.thinking, b.thinkingSignature])).toEqual([["recovered reasoning", signature]]);
 	});
 
+	it("restores every provider-opaque block in source order after streamed blocks", async () => {
+		const thinking = { type: "thinking" as const, thinking: "reason", thinkingSignature: "sig_reason" };
+		const serverUse = {
+			type: "anthropicServerTool" as const,
+			block: {
+				type: "server_tool_use" as const,
+				id: "srvtoolu_1",
+				name: "web_search" as const,
+				input: { query: "current UTC date" },
+			},
+		};
+		const serverResult = {
+			type: "anthropicServerTool" as const,
+			block: {
+				type: "web_search_tool_result" as const,
+				tool_use_id: "srvtoolu_1",
+				content: [{ type: "web_search_result", encrypted_content: "encrypted-result" }],
+			},
+		};
+		const redacted = { type: "redactedThinking" as const, data: "encrypted-thinking" };
+		const fallback = {
+			type: "fallback" as const,
+			from: { model: "claude-fable-5" },
+			to: { model: "claude-opus-5" },
+		};
+		const text = { type: "text" as const, text: "verified" };
+		const call: ToolCall = {
+			type: "toolCall",
+			id: "toolu_write",
+			name: "write",
+			arguments: { path: "/tmp/date", content: "verified" },
+		};
+		const terminal = msg({
+			content: [thinking, serverUse, serverResult, redacted, fallback, text, call],
+			stopReason: "toolUse",
+		});
+
+		const { events, result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({
+				type: "thinking_delta",
+				contentIndex: 0,
+				delta: thinking.thinking,
+				partial: msg({ content: [{ ...thinking, thinkingSignature: "" }] }),
+			});
+			inner.push({
+				type: "thinking_end",
+				contentIndex: 0,
+				content: thinking.thinking,
+				partial: msg({ content: [thinking] }),
+			});
+			inner.push({ type: "text_delta", contentIndex: 5, delta: text.text, partial: terminal });
+			inner.push({ type: "text_end", contentIndex: 5, content: text.text, partial: terminal });
+			inner.push({ type: "toolcall_start", contentIndex: 6, partial: terminal });
+			inner.push({ type: "toolcall_end", contentIndex: 6, toolCall: call, partial: terminal });
+			inner.push({ type: "done", reason: "toolUse", message: terminal });
+		});
+
+		expect(result.content).toEqual(terminal.content);
+		expect(result.content.slice(1, 3)).toEqual([serverUse, serverResult]);
+		const toolStart = events.find(event => event.type === "toolcall_start");
+		if (toolStart?.type !== "toolcall_start") throw new Error("Missing projected tool-call start");
+		expect(toolStart.contentIndex).toBe(6);
+		expect(toolStart.partial.content).toBe(result.content);
+	});
+
+	it("keeps healed and native thinking from different source blocks separate", async () => {
+		const leakedText = { type: "text" as const, text: "before```thinking\nhealed\n```" };
+		const serverTool = {
+			type: "anthropicServerTool" as const,
+			block: {
+				type: "web_search_tool_result" as const,
+				tool_use_id: "srvtoolu_1",
+				content: [{ type: "web_search_result", encrypted_content: "encrypted-result" }],
+			},
+		};
+		const nativeThinking = {
+			type: "thinking" as const,
+			thinking: "native",
+			thinkingSignature: "sig_native",
+		};
+		const terminal = msg({ content: [leakedText, serverTool, nativeThinking] });
+
+		const { result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "text_delta", contentIndex: 0, delta: leakedText.text, partial: terminal });
+			inner.push({
+				type: "thinking_delta",
+				contentIndex: 2,
+				delta: nativeThinking.thinking,
+				partial: terminal,
+			});
+			inner.push({
+				type: "thinking_end",
+				contentIndex: 2,
+				content: nativeThinking.thinking,
+				partial: terminal,
+			});
+			inner.push({ type: "done", reason: "stop", message: terminal });
+		});
+
+		expect(result.content.map(block => block.type)).toEqual(["text", "thinking", "anthropicServerTool", "thinking"]);
+		expect(thinks(result).map(block => [block.thinking, block.thinkingSignature])).toEqual([
+			["healed\n", undefined],
+			["native", "sig_native"],
+		]);
+	});
+
+	it("restores provider-opaque blocks that exist only in the terminal message", async () => {
+		const content: AssistantMessage["content"] = [
+			{ type: "redactedThinking", data: "encrypted-thinking" },
+			{
+				type: "fallback",
+				from: { model: "claude-fable-5" },
+				to: { model: "claude-opus-5" },
+			},
+			{
+				type: "anthropicServerTool",
+				block: {
+					type: "server_tool_use",
+					id: "srvtoolu_1",
+					name: "web_search",
+					input: { query: "current UTC date" },
+				},
+			},
+			{
+				type: "anthropicServerTool",
+				block: {
+					type: "web_search_tool_result",
+					tool_use_id: "srvtoolu_1",
+					content: [{ type: "web_search_result", encrypted_content: "encrypted-result" }],
+				},
+			},
+		];
+		const { events, result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "done", reason: "stop", message: msg({ content }) });
+		});
+
+		expect(result.content).toEqual(content);
+		const start = events.find(event => event.type === "start");
+		if (start?.type !== "start") throw new Error("Missing projected start");
+		expect(start.partial.content).toBe(result.content);
+	});
+
+	it("resets terminal text signatures at source block boundaries", async () => {
+		const content: AssistantMessage["content"] = [
+			{ type: "text", text: "signed text", textSignature: "sig-1" },
+			{ type: "text", text: "unsigned text" },
+		];
+		const { result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "done", reason: "stop", message: msg({ content }) });
+		});
+
+		expect(result.content).toEqual(content);
+	});
+
+	it("preserves a text signature that first arrives on text_end", async () => {
+		const unsigned = msg({ content: [{ type: "text", text: "answer" }] });
+		const signed = msg({ content: [{ type: "text", text: "answer", textSignature: "sig-final" }] });
+		const { result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({ type: "text_delta", contentIndex: 0, delta: "answer", partial: unsigned });
+			inner.push({ type: "text_end", contentIndex: 0, content: "answer", partial: signed });
+			inner.push({ type: "done", reason: "stop", message: signed });
+		});
+
+		expect(result.content).toEqual(signed.content);
+	});
+
 	it("preserves native tool-call ids and streamed partial JSON while healing", async () => {
 		const inner = new AssistantMessageEventStream();
 		const out = wrapLeakedThinkingStream(inner);
@@ -417,6 +588,25 @@ describe("wrapLeakedThinkingStream", () => {
 				partialJson: '{"command":"echo hi"}',
 			},
 		]);
+	});
+
+	it("heals a fence spanning streamed text and the terminal-only tail", async () => {
+		const streamed = "Intro.```think";
+		const complete = "Intro.```thinking\nplan\n```Outro.";
+		const { result } = await runWrapper(inner => {
+			inner.push({ type: "start", partial: msg() });
+			inner.push({
+				type: "text_delta",
+				contentIndex: 0,
+				delta: streamed,
+				partial: msg({ content: [{ type: "text", text: streamed }] }),
+			});
+			inner.push({ type: "done", reason: "stop", message: msg({ content: [{ type: "text", text: complete }] }) });
+		});
+
+		expect(result.content.map(block => block.type)).toEqual(["text", "thinking", "text"]);
+		expect(texts(result)).toEqual(["Intro.", "Outro."]);
+		expect(thinks(result).map(block => block.thinking)).toEqual(["plan\n"]);
 	});
 
 	it("heals a fence that only appears in the terminal message (no prior text deltas)", async () => {
@@ -594,5 +784,193 @@ describe("leaked thinking healing through stream()", () => {
 			.join("");
 		expect(thinking).toContain("Deliberate.");
 		expect(texts(result).join("").trim()).toBe("Final answer.");
+	});
+
+	it("replays provider-opaque history on a custom Anthropic continuation", async () => {
+		const searchResult = {
+			type: "web_search_tool_result",
+			tool_use_id: "srvtoolu_1",
+			content: [
+				{
+					type: "web_search_result",
+					url: "https://example.test/date",
+					title: "UTC date",
+					encrypted_content: "opaque-search-result",
+				},
+			],
+		};
+		const nativeSearchResponse = [
+			sseFrame("message_start", {
+				type: "message_start",
+				message: { id: "msg_native_search", usage: { input_tokens: 12, output_tokens: 0 } },
+			}),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "thinking", thinking: "" },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "thinking_delta", thinking: "Choose a source." },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "signature_delta", signature: "sig-1" },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 1,
+				content_block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search" },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 1,
+				delta: { type: "input_json_delta", partial_json: '{"query":"current UTC date"}' },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 1 }),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 2,
+				content_block: searchResult,
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 2 }),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 3,
+				content_block: { type: "thinking", thinking: "" },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 3,
+				delta: { type: "thinking_delta", thinking: "Use the result." },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 3,
+				delta: { type: "signature_delta", signature: "sig-2" },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 3 }),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 4,
+				content_block: { type: "tool_use", id: "toolu_write", name: "write", input: {} },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 4,
+				delta: { type: "input_json_delta", partial_json: '{"path":"date.txt","content":"2026-07-27"}' },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 4 }),
+			sseFrame("message_delta", {
+				type: "message_delta",
+				delta: { stop_reason: "tool_use" },
+				usage: {
+					input_tokens: 12,
+					output_tokens: 20,
+					server_tool_use: { web_search_requests: 1 },
+				},
+			}),
+			sseFrame("message_stop", { type: "message_stop" }),
+		].join("");
+		const continuationResponse = [
+			sseFrame("message_start", {
+				type: "message_start",
+				message: { id: "msg_continuation", usage: { input_tokens: 30, output_tokens: 0 } },
+			}),
+			sseFrame("content_block_start", {
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "text", text: "" },
+			}),
+			sseFrame("content_block_delta", {
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "text_delta", text: "DONE" },
+			}),
+			sseFrame("content_block_stop", { type: "content_block_stop", index: 0 }),
+			sseFrame("message_delta", {
+				type: "message_delta",
+				delta: { stop_reason: "end_turn" },
+				usage: { input_tokens: 30, output_tokens: 1 },
+			}),
+			sseFrame("message_stop", { type: "message_stop" }),
+		].join("");
+		let requestCount = 0;
+		let continuationRequest: unknown;
+		const customFetch = Object.assign(
+			async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+				requestCount++;
+				if (requestCount === 2) {
+					if (typeof init?.body !== "string") throw new Error("Expected JSON request body");
+					continuationRequest = JSON.parse(init.body);
+				}
+				return new Response(requestCount === 1 ? nativeSearchResponse : continuationResponse, {
+					status: 200,
+					headers: { "content-type": "text/event-stream", "request-id": `req_${requestCount}` },
+				});
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const customModel = anthropicModel({
+			provider: "anthropic",
+			baseUrl: "https://anthropic-proxy.example.test/v1",
+		});
+		const first = await stream(customModel, context, { apiKey: "test", fetch: customFetch }).result();
+		expect(first.content.map(block => block.type)).toEqual([
+			"thinking",
+			"anthropicServerTool",
+			"anthropicServerTool",
+			"thinking",
+			"toolCall",
+		]);
+
+		await stream(
+			customModel,
+			{
+				messages: [
+					...context.messages,
+					first,
+					{
+						role: "toolResult",
+						toolCallId: "toolu_write",
+						toolName: "write",
+						content: [{ type: "text", text: "Wrote date.txt" }],
+						isError: false,
+						timestamp: 2,
+					},
+				],
+			},
+			{ apiKey: "test", fetch: customFetch },
+		).result();
+
+		if (
+			typeof continuationRequest !== "object" ||
+			continuationRequest === null ||
+			!("messages" in continuationRequest) ||
+			!Array.isArray(continuationRequest.messages)
+		) {
+			throw new Error("Expected captured Anthropic messages");
+		}
+		const assistant = continuationRequest.messages.find(
+			message =>
+				typeof message === "object" && message !== null && "role" in message && message.role === "assistant",
+		);
+		if (
+			typeof assistant !== "object" ||
+			assistant === null ||
+			!("content" in assistant) ||
+			!Array.isArray(assistant.content)
+		) {
+			throw new Error("Expected captured assistant content");
+		}
+		expect(
+			assistant.content.map((block: unknown) =>
+				typeof block === "object" && block !== null && "type" in block ? block.type : undefined,
+			),
+		).toEqual(["thinking", "server_tool_use", "web_search_tool_result", "thinking", "tool_use"]);
+		expect(assistant.content[2]).toEqual(searchResult);
 	});
 });

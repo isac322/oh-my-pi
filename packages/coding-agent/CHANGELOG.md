@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed session persistence truncating signed or opaque Anthropic replay blocks, and reparented histories carrying provider-bound server-tool state, preventing invalid signed continuations after compaction and branch reconstruction ([#6703](https://github.com/can1357/oh-my-pi/issues/6703)).
+
 ## [17.1.4] - 2026-07-26
 
 ### Added

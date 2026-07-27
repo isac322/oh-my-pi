@@ -67,7 +67,9 @@ const REPLAN_TITLE_CONTEXT_TURN_LIMIT = 6;
 export function sanitizeAssistantForReparentedHistory(message: AssistantMessage): AssistantMessage {
 	const content: AssistantMessage["content"] = [];
 	for (const block of message.content) {
-		if (block.type === "redactedThinking") continue;
+		if (block.type === "redactedThinking" || block.type === "anthropicServerTool" || block.type === "fallback") {
+			continue;
+		}
 		if (block.type === "thinking") {
 			content.push({ type: "thinking", thinking: block.thinking });
 			continue;

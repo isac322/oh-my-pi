@@ -129,6 +129,24 @@ describe("session atomic reasoning persistence", () => {
 		expect(redactedThinking.data.endsWith(truncationNotice)).toBe(false);
 	});
 
+	it("preserves an oversized Anthropic web-search result verbatim", () => {
+		using tempDir = TempDir.createSync("@pi-session-atomic-web-search-");
+		const blobStore = new BlobStore(tempDir.path());
+		const encryptedContent = `encrypted_${"w".repeat(600_000)}`;
+		const serverTool = {
+			type: "anthropicServerTool" as const,
+			block: {
+				type: "web_search_tool_result" as const,
+				tool_use_id: "srvtoolu_1",
+				content: [{ type: "web_search_result", encrypted_content: encryptedContent }],
+			},
+		};
+
+		const message = persistedAssistant(assistantEntry([serverTool], undefined), blobStore);
+
+		expect(message.content).toEqual([serverTool]);
+	});
+
 	it("still truncates oversized UNSIGNED thinking and text blocks", () => {
 		using tempDir = TempDir.createSync("@pi-session-atomic-unsigned-");
 		const blobStore = new BlobStore(tempDir.path());

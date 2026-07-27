@@ -109,7 +109,10 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 		// `encrypted_content`, server-validated on replay — atomic like signed blocks.
 		const encryptedReasoning =
 			obj.type === "reasoning" && "encrypted_content" in obj && isNonEmptyString(obj.encrypted_content);
-		if (signed || redacted || encryptedReasoning) return obj;
+		// Anthropic web-search results can contain a large encrypted replay blob.
+		// The call/result pair is provider-validated as one opaque history sequence.
+		const anthropicServerTool = obj.type === "anthropicServerTool";
+		if (signed || redacted || encryptedReasoning || anthropicServerTool) return obj;
 	}
 
 	if (typeof obj === "string") {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed proxy continuations dropping terminal-only provider replay blocks by accepting finalized assistant content on terminal events while retaining compatibility with older proxy servers.
+
 ## [17.1.4] - 2026-07-26
 
 ### Changed
